@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+quota_data.json
+upgrade_requests.json
+test_api.py
+test_httpx.py
+*.bak

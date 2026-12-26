@@ -2,6 +2,7 @@ import os
 import json
 import base64
 import io
+import math
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -12,9 +13,10 @@ try:
 except ImportError:
     docx = None
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, File, UploadFile, Form, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
@@ -37,24 +39,70 @@ app.add_middleware(
 )
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+ADMIN_SECRET = os.getenv("ADMIN_SECRET")
 
-# ── TIER SYSTEM (question-based credits) ─────────────────────
+def require_admin(request: Request):
+    if not ADMIN_SECRET or request.headers.get("x-admin-secret") != ADMIN_SECRET:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+# ── DATABASE AND LOGIN CHECK (Supabase) ──────────────────────
+# Both switch on when SUPABASE_SECRET_KEY is set. Without it, data stays in
+# the JSON files below and logins are not checked.
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://pyqpydfscuhctysomolb.supabase.co").rstrip("/")
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+DB_ON = bool(SUPABASE_SECRET_KEY)
+
+def _db(method: str, table: str, params: dict = None, body: dict = None, prefer: str = "return=representation") -> Optional[list]:
+    """One Supabase table request. Returns the rows, or None if the row already exists."""
+    headers = {"apikey": SUPABASE_SECRET_KEY, "Prefer": prefer}
+    if SUPABASE_SECRET_KEY.startswith("eyJ"):  # older service_role keys need this too
+        headers["Authorization"] = f"Bearer {SUPABASE_SECRET_KEY}"
+    try:
+        res = httpx.request(method, f"{SUPABASE_URL}/rest/v1/{table}", params=params, json=body, headers=headers, timeout=10)
+        if res.status_code == 409:
+            return None
+        res.raise_for_status()
+        return res.json()
+    except httpx.HTTPError as e:
+        print(f"Database error: {e}")
+        raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
+
+def login_user(request: Request) -> Optional[str]:
+    """The real user id, taken from the app's login token."""
+    if not DB_ON:
+        return None
+    token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    try:
+        res = httpx.get(f"{SUPABASE_URL}/auth/v1/user", headers={"apikey": SUPABASE_SECRET_KEY, "Authorization": f"Bearer {token}"}, timeout=10)
+    except httpx.HTTPError as e:
+        print(f"Login check error: {e}")
+        raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
+    if res.status_code >= 500 or res.status_code == 429:
+        raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
+    if res.status_code != 200:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    return res.json()["id"]
+
+# ── PLANS ────────────────────────────────────────────────────
+# "limit" is the daily credits for the plan's AIs. "light" is a second daily
+# allowance: when the first one ends, chat carries on with the Light AIs.
+# 1 credit = Rs 0.002 of real AI cost, so a customer who uses everything every
+# day costs (limit + light) x 0.06 rupees a month: about two thirds of the price.
 TIERS = {
-    "free":     {"limit": 400,    "label": "Free",     "price": 0},
-    "starter":  {"limit": 700,    "label": "Starter",  "price": 199},
-    "pro":      {"limit": 9000,   "label": "Pro",      "price": 799},
-    "ultra":    {"limit": 20000,  "label": "Ultra",    "price": 1299},
-    "ultimate": {"limit": 999999, "label": "Ultimate", "price": 1499},
+    "free":     {"limit": 200,    "light": 0,    "label": "Free",     "price": 0},
+    "starter":  {"limit": 1200,   "light": 1000, "label": "Starter",  "price": 199},
+    "pro":      {"limit": 7500,   "light": 1500, "label": "Pro",      "price": 799},
+    "ultra":    {"limit": 13000,  "light": 1500, "label": "Ultra",    "price": 1299},
+    "ultimate": {"limit": 15000,  "light": 2000, "label": "Ultimate", "price": 1499},
 }
+PLAN_DAYS = 30
+RUPEES_PER_DOLLAR = 110  # above the real rate, to cover OpenRouter's fee and card charges
+CREDITS_PER_DOLLAR = RUPEES_PER_DOLLAR / 0.002
+IMAGE_CREDITS = 40
 
-# Each action costs 1 credit (1 question = 1 credit)
-TOKEN_COSTS = {
-    "chat":    20,
-    "analyze": 20,
-    "image":   40,
-}
-
-# ── TOKEN MANAGER (JSON file storage) ────────────────────────
+# ── TOKEN MANAGER ────────────────────────────────────────────
 QUOTA_FILE = Path("quota_data.json")
 
 def _load_quota() -> dict:
@@ -69,106 +117,202 @@ def _save_quota(data: dict):
     QUOTA_FILE.write_text(json.dumps(data, indent=2))
 
 def _today() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")  # India time
 
-def get_user_quota(user_id: str) -> dict:
-    """Get or create a user's quota record. Resets daily."""
+def _find_user(user_id: str) -> Optional[dict]:
+    if DB_ON:
+        rows = _db("GET", "ekyra_credits", {"user_id": f"eq.{user_id}"})
+        return rows[0] if rows else None
+    return _load_quota().get(user_id)
+
+def _save_used(user_id: str, old: Optional[dict], used: dict) -> bool:
+    """Saves today's used credits. False if another request changed them first."""
+    new = {"date": _today(), **used}
+    if DB_ON:
+        if old is None:
+            return bool(_db("POST", "ekyra_credits", body={"user_id": user_id, **new}))
+        same = {k: f"eq.{old[k]}" for k in ("date", "used", "light_used")}
+        return bool(_db("PATCH", "ekyra_credits", {"user_id": f"eq.{user_id}", **same}, new))
     data = _load_quota()
+    data[user_id] = {"tier": "free", **(old or {}), **new}
+    _save_quota(data)
+    return True
+
+def _quota_view(user_id: str, user: Optional[dict]) -> dict:
+    user = user or {}
     today = _today()
-    
-    if user_id not in data:
-        data[user_id] = {"tier": "free", "date": today, "used": 0}
-        _save_quota(data)
-    
-    user = data[user_id]
-    
-    # Daily reset: if the date is different, reset usage
-    if user.get("date") != today:
-        user["used"] = 0
-        user["date"] = today
-        _save_quota(data)
-    
     tier = user.get("tier", "free")
-    limit = TIERS.get(tier, TIERS["free"])["limit"]
-    remaining = max(0, limit - user.get("used", 0))
-    
+    expires = user.get("expires")
+    if tier not in TIERS or (expires and expires < today):
+        tier, expires = "free", None
+    info = TIERS[tier]
+    days = (date.fromisoformat(today) - date.fromisoformat(user.get("date") or today)).days
+
+    def used_today(key: str, name: str) -> int:
+        # A new day starts at 0, plus anything that went over the limit before.
+        used = user.get(key, 0)
+        if days > 0:
+            used -= TIERS.get(user.get("tier"), info)[name] + info[name] * (days - 1)
+        return max(0, used)
+
+    used = used_today("used", "limit")
+    light_used = used_today("light_used", "light")
     return {
         "user_id": user_id,
         "tier": tier,
-        "tier_label": TIERS.get(tier, TIERS["free"])["label"],
-        "limit": limit,
-        "used": user.get("used", 0),
-        "remaining": remaining,
+        "tier_label": info["label"],
+        "limit": info["limit"],
+        "used": used,
+        "remaining": max(0, info["limit"] - used),
+        "light_limit": info["light"],
+        "light_used": light_used,
+        "light_remaining": max(0, info["light"] - light_used),
+        "expires": expires,
     }
 
-def consume_tokens(user_id: str, action: str) -> dict:
-    """Consume tokens for an action. Returns quota info or raises if exceeded."""
-    cost = TOKEN_COSTS.get(action, 50)
-    quota = get_user_quota(user_id)
-    
-    if quota["remaining"] < cost:
-        tier = quota["tier"]
-        if tier == "free":
-            return {
-                "error": "quota_exceeded",
-                "message": "You've used all your free messages for today! 🐙 Upgrade to Starter or Pro for more. See you tomorrow!",
-                "quota": quota,
-            }
-        else:
-            return {
-                "error": "quota_exceeded",
-                "message": f"Daily limit reached for your {quota['tier_label']} plan. Your quota resets tomorrow at midnight UTC!",
-                "quota": quota,
-            }
-    
-    # Deduct tokens
-    data = _load_quota()
-    data[user_id]["used"] = data[user_id].get("used", 0) + cost
-    _save_quota(data)
-    
-    return {"ok": True, "quota": get_user_quota(user_id)}
+def get_user_quota(user_id: str) -> dict:
+    return _quota_view(user_id, _find_user(user_id))
+
+def reserve(user_id: str, choices: list) -> dict:
+    """Holds credits for the first choice the user can afford.
+    Each choice is (AI id or "image", credits needed, "used" or "light_used")."""
+    for _ in range(5):
+        user = _find_user(user_id)
+        quota = _quota_view(user_id, user)
+        left = {"used": quota["remaining"], "light_used": quota["light_remaining"]}
+        pick = next((c for c in choices if left[c[2]] >= c[1]), None)
+
+        if pick is None:
+            most = max(left.values())
+            if most >= 20:
+                message = f"This needs about {min(c[1] for c in choices)} credits and you have {most} left today. Try another AI or a shorter message, or come back after the limit resets at midnight."
+            elif quota["tier"] == "free":
+                message = "You've used all your free credits for today! 🐙 Upgrade to Starter or Pro for more, or come back tomorrow!"
+            else:
+                message = f"Daily limit reached for your {quota['tier_label']} plan. Your credits reset at midnight."
+            return {"error": "quota_exceeded", "message": message, "quota": quota}
+
+        model, need, pool = pick
+        used = {"used": quota["used"], "light_used": quota["light_used"]}
+        used[pool] += need
+        if _save_used(user_id, user, used):
+            return {"user_id": user_id, "model": model, "held": need, "pool": pool,
+                    "budget": left[pool], "quota": _quota_view(user_id, {**(user or {}), "date": _today(), **used})}
+    raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
+
+def settle(hold: dict, credits: int) -> dict:
+    """Swaps the held credits for what the reply really cost (0 = give them back)."""
+    try:
+        for _ in range(5):
+            user = _find_user(hold["user_id"])
+            quota = _quota_view(hold["user_id"], user)
+            used = {"used": quota["used"], "light_used": quota["light_used"]}
+            used[hold["pool"]] = max(0, used[hold["pool"]] + credits - hold["held"])
+            if _save_used(hold["user_id"], user, used):
+                return _quota_view(hold["user_id"], {**user, "date": _today(), **used})
+    except Exception as e:
+        print(f"Settle error: {e}")
+    return hold["quota"]
 
 
 # ── AI MODEL CONFIG ──────────────────────────────────────────
-ACTIVE_MODELS = [
-    {
-        "id": "Auto",
-        "name": "Auto ✨",
-        "desc": "Picks best AI for you",
-        "theme": "auto",
-        "api_model": "openai/gpt-4o"
+# OpenRouter id: (name, dollars per million input tokens, per million output tokens)
+# Prices checked on openrouter.ai on 2026-12-26. They only set the estimate shown
+# to users: the real charge comes from the cost OpenRouter reports for each reply.
+AI = {
+    "anthropic/claude-haiku-5.5":   ("Claude Haiku 5.5", 0.10, 0.50),
+    "openai/gpt-6-luna":            ("GPT 6 Luna", 0.10, 0.50),
+    "google/gemini-2.5-flash-lite": ("Gemini 2.5 Flash Lite", 0.10, 0.40),
+    "x-ai/grok-4.3":                ("Grok 4.3", 1.25, 2.50),
+    "google/gemini-3.7-flash":      ("Gemini 3.7 Flash", 1.50, 7.50),
+    "anthropic/claude-sonnet-5.6":  ("Claude Sonnet 5.6", 2, 10),
+    "openai/gpt-6.2-sol":           ("GPT 6.2 Sol", 2, 10),
+    "x-ai/grok-4.7":                ("Grok 4.7", 2, 6),
+    "google/gemini-4-neon":         ("Gemini 4 Neon", 3, 15),
+    "anthropic/claude-opus-5.6":    ("Claude Opus 5.6", 4, 20),
+}
+BRANDS = {  # id: (description, theme)
+    "Gemini":  ("Emails & Google Services", "gemini"),
+    "Claude":  ("Coding, Essays & Reading", "claude"),
+    "ChatGPT": ("Quick basics & small tasks", "gpt"),
+    "Grok":    ("Real-time news from X", "grok"),
+}
+LEVEL_MODELS = {
+    "light": {
+        "ChatGPT": "openai/gpt-6-luna",
+        "Claude":  "anthropic/claude-haiku-5.5",
+        "Gemini":  "google/gemini-2.5-flash-lite",
+        "Grok":    "x-ai/grok-4.3",
     },
-    {
-        "id": "Gemini",
-        "name": "Gemini 3.1 Pro",
-        "desc": "Emails & Google Services",
-        "theme": "gemini",
-        "api_model": "google/gemini-3.1-pro-preview"
+    "medium": {
+        "ChatGPT": "openai/gpt-6.2-sol",
+        "Claude":  "anthropic/claude-sonnet-5.6",
+        "Gemini":  "google/gemini-3.7-flash",
+        "Grok":    "x-ai/grok-4.3",
     },
-    {
-        "id": "Claude",
-        "name": "Claude Sonnet 5",
-        "desc": "Coding, Essays & Reading",
-        "theme": "claude",
-        "api_model": "anthropic/claude-sonnet-5"
+    "premium": {
+        "ChatGPT": "openai/gpt-6.2-sol",
+        "Claude":  "anthropic/claude-sonnet-5.6",
+        "Gemini":  "google/gemini-4-neon",
+        "Grok":    "x-ai/grok-4.7",
     },
-    {
-        "id": "ChatGPT",
-        "name": "GPT-4o",
-        "desc": "Quick basics & small tasks",
-        "theme": "gpt",
-        "api_model": "openai/gpt-4o"
-    },
-    {
-        "id": "Grok",
-        "name": "Grok 4.6",
-        "desc": "Real-time news from X",
-        "theme": "grok",
-        "api_model": "x-ai/grok-4.6"
-    }
-]
+}
+PLAN_LEVEL = {"free": "light", "starter": "medium", "pro": "premium", "ultra": "premium", "ultimate": "premium"}
+TOP_MODELS = {"Claude Opus 5.6": "anthropic/claude-opus-5.6"}  # extra AI for Pro and above
+FILE_MODELS = {"light": "google/gemini-2.5-flash-lite", "medium": "google/gemini-3.7-flash", "premium": "google/gemini-3.7-flash"}
 
-MODEL_MAP = { m["id"]: m["api_model"] for m in ACTIVE_MODELS }
+def credits_for(model: str, tokens_in: int, tokens_out: int = 500) -> int:
+    _, price_in, price_out = AI[model]
+    return math.ceil((tokens_in * price_in + tokens_out * price_out) / 1_000_000 * CREDITS_PER_DOLLAR)
+
+def count_tokens(text: str) -> int:
+    """Rough size of a text. Hindi and Marathi take about one token per letter."""
+    other = sum(ord(c) > 127 for c in text)
+    return other + (len(text) - other) // 4
+
+def max_reply(model: str, budget: int, tokens_in: int, level: str) -> int:
+    """Longest reply, in tokens, that still fits in the user's credits."""
+    fits = (budget - credits_for(model, tokens_in, 0)) / CREDITS_PER_DOLLAR * 1_000_000 / AI[model][2]
+    return max(300, min(1500 if level == "light" else 4000, int(fits)))
+
+def real_credits(model: str, replies: list) -> int:
+    """What the replies really cost, from OpenRouter's own numbers."""
+    total = 0
+    for r in replies:
+        usage = r.get("usage") or {}
+        if usage.get("cost") is not None:
+            total += math.ceil(usage["cost"] * CREDITS_PER_DOLLAR)
+        else:
+            total += credits_for(model, usage.get("prompt_tokens", 1200), usage.get("completion_tokens", 500))
+    return max(1, total)
+
+def ai_name(answered: str) -> str:
+    """Friendly name of the AI that really answered."""
+    return next((info[0] for id, info in AI.items() if answered.startswith(id)), answered.split("/")[-1])
+
+def models_for(plan: str) -> list:
+    """The AI list for a plan, with the names that plan really gets."""
+    level = PLAN_LEVEL.get(plan, "light")
+    models = [{"id": "Auto", "name": "Auto ✨", "desc": "Picks best AI for you", "theme": "auto"}]
+    for brand, (desc, theme) in BRANDS.items():
+        model = LEVEL_MODELS[level][brand]
+        name = f"{brand} (Light)" if level == "light" else AI[model][0]
+        models.append({"id": brand, "name": name, "theme": theme, "desc": f"{desc} · ~{credits_for(model, 1200)} credits"})
+    for name, model in TOP_MODELS.items():
+        models.append({"id": name, "name": name, "theme": "claude", "locked": level != "premium",
+                       "desc": f"Deep thinking AI · ~{credits_for(model, 1200)} credits"})
+    return models
+
+def pick_choices(level: str, brand: str, tokens_in: int, top: str = "", easy: bool = False) -> list:
+    """What to try, in order: the AI asked for, then the Light one of the same brand."""
+    light = LEVEL_MODELS["light"][brand]
+    light_need = credits_for(light, tokens_in)
+    if level == "light":
+        return [(light, light_need, "used")]
+    if easy:
+        return [(light, light_need, "light_used"), (light, light_need, "used")]
+    model = TOP_MODELS[top] if level == "premium" and top in TOP_MODELS else LEVEL_MODELS[level][brand]
+    return [(model, credits_for(model, tokens_in), "used"), (light, light_need, "light_used")]
 
 
 # ── REQUEST MODELS ───────────────────────────────────────────
@@ -214,22 +358,22 @@ def _save_upgrades(data: list):
 @app.get("/")
 @app.get("/health")
 def health_check():
-    return {"status": "online"}
+    return {"status": "online", "database": DB_ON}
 
 @app.get("/models")
-def get_models():
-    """Returns the list of active models for the frontend to render"""
-    return {"models": ACTIVE_MODELS}
+def get_models(plan: str = "free"):
+    """Returns the AIs of a plan for the app to show"""
+    return {"models": models_for(plan)}
 
 @app.get("/quota/{user_id}")
-def get_quota(user_id: str):
+def get_quota(user_id: str, login: Optional[str] = Depends(login_user)):
     """Returns the user's current quota status"""
-    return get_user_quota(user_id)
+    return get_user_quota(login or user_id)
 
 
 # ── UPGRADE REQUEST ENDPOINT ─────────────────────────────────
 @app.post("/upgrade-request")
-def submit_upgrade_request(req: UpgradeRequest):
+def submit_upgrade_request(req: UpgradeRequest, login: Optional[str] = Depends(login_user)):
     """Stores a pending upgrade request (manual UPI verification)"""
     valid_plans = ["starter", "pro", "ultra", "ultimate"]
     if req.plan not in valid_plans:
@@ -239,53 +383,67 @@ def submit_upgrade_request(req: UpgradeRequest):
     if req.amount != expected_price:
         raise HTTPException(status_code=400, detail=f"Amount mismatch. Expected {expected_price} for {req.plan} plan.")
     
-    upgrades = _load_upgrades()
-    upgrades.append({
-        "user_id": req.user_id,
+    entry = {
+        "user_id": login or req.user_id,
         "plan": req.plan,
         "amount": req.amount,
         "utr": req.utr,
         "status": "pending",
         "requested_at": datetime.now(timezone.utc).isoformat(),
-    })
-    _save_upgrades(upgrades)
+    }
+    if DB_ON:
+        _db("POST", "ekyra_payments", body=entry)
+    else:
+        _save_upgrades(_load_upgrades() + [entry])
     return {"status": "ok", "message": f"Upgrade request for {req.plan} plan submitted successfully."}
 
 
 @app.get("/upgrade-requests")
-def list_upgrade_requests():
+def list_upgrade_requests(request: Request):
     """Admin endpoint to view all pending upgrade requests"""
+    require_admin(request)
+    if DB_ON:
+        return {"requests": _db("GET", "ekyra_payments", {"order": "requested_at.desc"})}
     return {"requests": _load_upgrades()}
 
 
 @app.post("/approve-upgrade/{user_id}/{plan}")
-def approve_upgrade(user_id: str, plan: str):
+def approve_upgrade(user_id: str, plan: str, request: Request):
     """Admin endpoint to approve an upgrade and change user tier"""
+    require_admin(request)
     if plan not in TIERS:
         raise HTTPException(status_code=400, detail="Invalid plan")
     
-    data = _load_quota()
-    if user_id not in data:
-        data[user_id] = {"tier": plan, "date": _today(), "used": 0}
+    approved = {"status": "approved", "approved_at": datetime.now(timezone.utc).isoformat()}
+    # 30 days from today, or added to the days left when the same plan is renewed
+    today = _today()
+    user = _find_user(user_id) or {}
+    start = max(today, user.get("expires") or today) if user.get("tier") == plan else today
+    expires = None if plan == "free" else (date.fromisoformat(start) + timedelta(days=PLAN_DAYS)).isoformat()
+    change = {"tier": plan, "expires": expires}
+    if user.get("tier") != plan:  # a new plan starts with full credits
+        change.update(date=today, used=0, light_used=0)
+    if DB_ON:
+        _db("POST", "ekyra_credits", {"on_conflict": "user_id"}, {"user_id": user_id, **change},
+            "resolution=merge-duplicates,return=representation")
+        _db("PATCH", "ekyra_payments",
+            {"user_id": f"eq.{user_id}", "plan": f"eq.{plan}", "status": "eq.pending"}, approved)
     else:
-        data[user_id]["tier"] = plan
-    _save_quota(data)
-    
-    # Mark request as approved
-    upgrades = _load_upgrades()
-    for u in upgrades:
-        if u["user_id"] == user_id and u["plan"] == plan and u["status"] == "pending":
-            u["status"] = "approved"
-            u["approved_at"] = datetime.now(timezone.utc).isoformat()
-            break
-    _save_upgrades(upgrades)
+        data = _load_quota()
+        data.setdefault(user_id, {}).update(change)
+        _save_quota(data)
+        upgrades = _load_upgrades()
+        for u in upgrades:
+            if u["user_id"] == user_id and u["plan"] == plan and u["status"] == "pending":
+                u.update(approved)
+        _save_upgrades(upgrades)
     
     return {"status": "ok", "message": f"User {user_id} upgraded to {plan}", "quota": get_user_quota(user_id)}
 
 
 # ── SMART ROUTER ─────────────────────────────────────────────
-async def route_prompt(prompt: str, api_key: str) -> str:
-    """Uses a fast model to intelligently route the user's prompt to the best AI."""
+async def route_prompt(prompt: str, api_key: str) -> tuple:
+    """Uses a fast model to pick the best AI, and to tell if the Light one is enough."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "HTTP-Referer": "https://ekyra.app", 
@@ -299,17 +457,18 @@ async def route_prompt(prompt: str, api_key: str) -> str:
         "- GEMINI: Use for 'how-to' questions, learning tasks, explanations about how to do things, or questions related to Google Workspace (email, Gmail, PowerPoint, etc).\n"
         "- GROK: Use for questions about real-time news, current events, or Twitter/X.\n"
         "- GPT: Use for simple explanations ('explain this to me'), basic general knowledge, casual chat, or if the prompt doesn't clearly fit the others.\n\n"
-        "Output ONLY ONE WORD from this list: CLAUDE, GEMINI, GROK, GPT"
+        "Then judge the difficulty: EASY if a small AI model can answer it well (greetings, small talk, simple facts, short messages, translations), otherwise HARD.\n"
+        "Output ONLY TWO WORDS: one of CLAUDE, GEMINI, GROK, GPT, then EASY or HARD. Example: CLAUDE HARD"
     )
     
     payload = {
         "model": "openai/gpt-4o-mini",
         "messages": [
             {"role": "system", "content": system_instruction},
-            {"role": "user", "content": prompt}
+            {"role": "user", "content": prompt[:2000]}
         ],
         "temperature": 0.0,
-        "max_tokens": 5
+        "max_tokens": 10
     }
     
     try:
@@ -319,13 +478,14 @@ async def route_prompt(prompt: str, api_key: str) -> str:
             data = res.json()
             decision = data["choices"][0]["message"]["content"].strip().upper()
             
-            if "CLAUDE" in decision: return "Claude"
-            if "GEMINI" in decision: return "Gemini"
-            if "GROK" in decision: return "Grok"
-            return "ChatGPT"
+            easy = "EASY" in decision
+            if "CLAUDE" in decision: return "Claude", easy
+            if "GEMINI" in decision: return "Gemini", easy
+            if "GROK" in decision: return "Grok", easy
+            return "ChatGPT", easy
     except Exception as e:
         print(f"Router error: {e}")
-        return "ChatGPT"
+        return "ChatGPT", True
 
 
 # ── WEB SEARCH TOOL ──────────────────────────────────────────
@@ -349,25 +509,41 @@ def perform_web_search(query: str) -> str:
 
 # ── CHAT ENDPOINT ────────────────────────────────────────────
 @app.post("/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
     if not OPENROUTER_API_KEY or OPENROUTER_API_KEY == "your_openrouter_api_key_here":
         raise HTTPException(status_code=500, detail="API Key not configured on the backend.")
 
-    # ── CHECK QUOTA ──
-    token_result = consume_tokens(req.user_id, "chat")
-    if "error" in token_result:
-        return token_result  # Returns quota_exceeded message
+    user_id = login or req.user_id
+    level = PLAN_LEVEL[(await run_in_threadpool(get_user_quota, user_id))["tier"]]
 
-    # Match the requested model
-    if req.model == "Auto ✨" or req.model == "Auto":
+    # Older messages are left out once a chat gets long, to keep each reply cheap
+    history, room = [], 8000 if level == "light" else 16000
+    for msg in reversed(req.history):
+        room -= len(msg.content)
+        if room < 0:
+            break
+        history.insert(0, msg)
+    tokens_in = 500 + count_tokens(req.message) + sum(count_tokens(m.content) for m in history)
+
+    # ── PICK THE AI AND HOLD ITS CREDITS ──
+    easy = False
+    auto = req.model in ("Auto ✨", "Auto")
+    if auto:
         last_message = req.message if req.message else (req.history[-1].content if req.history else "")
-        matched_key = await route_prompt(last_message, OPENROUTER_API_KEY)
-        actual_model = MODEL_MAP[matched_key]
-        display_key = f"{matched_key} (Auto-Routed)"
+        brand, easy = await route_prompt(last_message, OPENROUTER_API_KEY)
+        if brand == "Grok" and (easy or level == "light"):
+            brand = "ChatGPT"  # Grok has no cheap version, and every AI here can search the web
     else:
-        matched_key = next((k for k in MODEL_MAP.keys() if k in req.model), "ChatGPT")
-        actual_model = MODEL_MAP[matched_key]
-        display_key = matched_key
+        brand = next((b for b in BRANDS if b in req.model), "ChatGPT")
+    choices = pick_choices(level, brand, tokens_in, req.model, easy)
+    hold = await run_in_threadpool(reserve, user_id, choices)
+    if "error" in hold:
+        return hold  # Returns quota_exceeded message
+    actual_model = hold["model"]
+    is_light = actual_model == LEVEL_MODELS["light"][brand]
+    extra = {}
+    if hold["pool"] == "light_used" and not easy and choices[0][0] != actual_model:
+        extra["notice"] = f"Not enough credits left today for {AI[choices[0][0]][0]}, so {AI[actual_model][0]} (Light) is answering."
 
     messages = []
     messages.append({
@@ -384,7 +560,7 @@ async def chat(req: ChatRequest):
         )
     })
     
-    for msg in req.history:
+    for msg in history:
         messages.append({"role": msg.role, "content": msg.content})
 
     if req.message:
@@ -439,6 +615,18 @@ async def chat(req: ChatRequest):
         "messages": messages,
         "tools": tools
     }
+    payload["max_tokens"] = max_reply(actual_model, hold["budget"], tokens_in, "light" if is_light else level)
+    payload["reasoning"] = {"effort": "low"}  # hidden thinking is charged too
+    if is_light:  # if this AI is down, another Light one answers
+        payload["models"] = list(dict.fromkeys([actual_model, LEVEL_MODELS["light"]["ChatGPT"], LEVEL_MODELS["light"]["Gemini"]]))
+        del payload["model"]
+
+    replies = []
+
+    async def finish(data: dict) -> dict:
+        quota = await run_in_threadpool(settle, hold, real_credits(actual_model, replies))
+        name = ai_name(data.get("model", actual_model))
+        return {"model_used": f"{name} (Auto)" if auto else name, "quota": quota, **extra}
 
     try:
         async with httpx.AsyncClient(timeout=90.0) as client:
@@ -449,6 +637,7 @@ async def chat(req: ChatRequest):
             )
             response.raise_for_status()
             data = response.json()
+            replies.append(data)
             
             message_obj = data["choices"][0]["message"]
             
@@ -478,13 +667,13 @@ async def chat(req: ChatRequest):
                     )
                     res2.raise_for_status()
                     data2 = res2.json()
+                    replies.append(data2)
                     ai_text = data2["choices"][0]["message"]["content"]
                     
                     return {
                         "response": ai_text,
-                        "model_used": display_key,
                         "reason": f"Searched web for: {args['query']}",
-                        "quota": get_user_quota(req.user_id),
+                        **await finish(data2),
                     }
                 
                 elif tool_name == "generate_image":
@@ -511,6 +700,7 @@ async def chat(req: ChatRequest):
                     )
                     res2.raise_for_status()
                     data2 = res2.json()
+                    replies.append(data2)
                     ai_text = data2["choices"][0]["message"]["content"] or ""
                     
                     # Make sure the image URL is in the response
@@ -519,23 +709,20 @@ async def chat(req: ChatRequest):
                     
                     return {
                         "response": ai_text,
-                        "model_used": display_key,
                         "reason": f"Generated image: {image_prompt[:50]}",
                         "image_url": image_url,
-                        "quota": get_user_quota(req.user_id),
+                        **await finish(data2),
                     }
             
             ai_text = message_obj.get("content", "")
-            quota = get_user_quota(req.user_id)
-            
             return {
                 "response": ai_text,
-                "model_used": display_key,
                 "reason": "Generated",
-                "quota": quota,
+                **await finish(data),
             }
     except Exception as e:
         print(f"Chat error: {str(e)}")
+        await run_in_threadpool(settle, hold, 0)
         raise HTTPException(status_code=500, detail="Failed to connect to AI provider.")
 
 
@@ -545,18 +732,15 @@ async def analyze_file(
     prompt: str = Form(...),
     model: str = Form(...),
     user_id: str = Form(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    login: Optional[str] = Depends(login_user)
 ):
     if not OPENROUTER_API_KEY or OPENROUTER_API_KEY == "your_openrouter_api_key_here":
         raise HTTPException(status_code=500, detail="API Key not configured on the backend.")
 
-    # ── CHECK QUOTA ──
-    token_result = consume_tokens(user_id, "analyze")
-    if "error" in token_result:
-        return token_result
-
+    user_id = login or user_id
+    level = PLAN_LEVEL[(await run_in_threadpool(get_user_quota, user_id))["tier"]]
     content = await file.read()
-    actual_model = MODEL_MAP["ChatGPT"]
     mime_type = file.content_type or ""
     filename_lower = file.filename.lower() if file.filename else ""
     is_image = mime_type.startswith("image/") or filename_lower.endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp'))
@@ -608,6 +792,19 @@ async def analyze_file(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to read document: {str(e)}. Ensure it is a valid text, PDF, or DOCX file.")
 
+    # ── HOLD CREDITS ──
+    tokens_in = 1500 if is_image else count_tokens(messages[1]["content"])
+    light = FILE_MODELS["light"]
+    light_need = credits_for(light, tokens_in)
+    if level == "light":
+        choices = [(light, light_need, "used")]
+    else:
+        choices = [(FILE_MODELS[level], credits_for(FILE_MODELS[level], tokens_in), "used"), (light, light_need, "light_used")]
+    hold = await run_in_threadpool(reserve, user_id, choices)
+    if "error" in hold:
+        return hold
+    actual_model = hold["model"]
+
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "HTTP-Referer": "https://ekyra.app",
@@ -619,30 +816,31 @@ async def analyze_file(
             response = await client.post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers=headers,
-                json={"model": actual_model, "messages": messages}
+                json={"model": actual_model, "messages": messages, "reasoning": {"effort": "low"},
+                      "max_tokens": max_reply(actual_model, hold["budget"], tokens_in, "light" if actual_model == light else level)}
             )
             response.raise_for_status()
             data = response.json()
-            quota = get_user_quota(user_id)
             return {
                 "response": data["choices"][0]["message"]["content"],
-                "model_used": "GPT-4o Vision",
-                "quota": quota,
+                "model_used": ai_name(data.get("model", actual_model)),
+                "quota": await run_in_threadpool(settle, hold, real_credits(actual_model, [data])),
             }
     except Exception as e:
         print(f"Analyze error: {str(e)}")
+        await run_in_threadpool(settle, hold, 0)
         raise HTTPException(status_code=500, detail="Failed to analyze file.")
 
 
 # ── IMAGE GENERATION ENDPOINT ────────────────────────────────
 @app.post("/image")
-async def generate_image(req: ImageGenRequest):
+async def generate_image(req: ImageGenRequest, login: Optional[str] = Depends(login_user)):
     import urllib.parse, os, base64
     
     # ── CHECK QUOTA ──
-    token_result = consume_tokens(req.user_id, "image")
-    if "error" in token_result:
-        return token_result
+    hold = await run_in_threadpool(reserve, login or req.user_id, [("image", IMAGE_CREDITS, "used"), ("image", IMAGE_CREDITS, "light_used")])
+    if "error" in hold:
+        return hold
 
     safe_prompt = urllib.parse.quote(req.prompt)
     model_requested = (req.model or "").lower()
