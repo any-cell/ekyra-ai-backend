@@ -4,6 +4,7 @@ import base64
 import io
 import math
 import random
+import re
 import time
 try:
     from pypdf import PdfReader
@@ -69,8 +70,8 @@ def _db(method: str, table: str, params: dict = None, body: dict = None, prefer:
         print(f"Database error: {e}")
         raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
 
-def login_user(request: Request) -> Optional[str]:
-    """The real user id, taken from the app's login token."""
+def login_info(request: Request) -> Optional[dict]:
+    """The real user (id, created_at...), looked up with the app's login token."""
     if not DB_ON:
         return None
     token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
@@ -85,7 +86,10 @@ def login_user(request: Request) -> Optional[str]:
         raise HTTPException(status_code=503, detail="Server is busy. Please try again.")
     if res.status_code != 200:
         raise HTTPException(status_code=401, detail="Please sign in again.")
-    return res.json()["id"]
+    return res.json()
+
+def login_user(user: Optional[dict] = Depends(login_info)) -> Optional[str]:
+    return user["id"] if user else None
 
 # ── PLANS ────────────────────────────────────────────────────
 # "limit" is the daily credits for the plan's AIs. "light" is a second daily
@@ -134,7 +138,7 @@ def _save_used(user_id: str, old: Optional[dict], used: dict) -> bool:
     if DB_ON:
         if old is None:
             return bool(_db("POST", "ekyra_credits", body={"user_id": user_id, **new}))
-        same = {k: f"eq.{old[k]}" for k in ("date", "used", "light_used")}
+        same = {k: f"eq.{old[k]}" for k in ("date", *used)}
         return bool(_db("PATCH", "ekyra_credits", {"user_id": f"eq.{user_id}", **same}, new))
     data = _load_quota()
     data[user_id] = {"tier": "free", **(old or {}), **new}
@@ -170,8 +174,16 @@ def _quota_view(user_id: str, user: Optional[dict]) -> dict:
         "light_limit": info["light"],
         "light_used": light_used,
         "light_remaining": max(0, info["light"] - light_used),
+        # Credits earned by inviting friends. They don't run out at midnight.
+        "bonus_remaining": max(0, (user.get("bonus") or 0) - (user.get("bonus_used") or 0)),
         "expires": expires,
     }
+
+def _used_now(user: Optional[dict], quota: dict) -> dict:
+    used = {"used": quota["used"], "light_used": quota["light_used"]}
+    if user and user.get("bonus"):
+        used["bonus_used"] = user["bonus_used"]
+    return used
 
 def get_user_quota(user_id: str) -> dict:
     return _quota_view(user_id, _find_user(user_id))
@@ -189,8 +201,9 @@ def reserve(user_id: str, choices: list) -> dict:
     for _ in _tries():
         user = _find_user(user_id)
         quota = _quota_view(user_id, user)
-        left = {"used": quota["remaining"], "light_used": quota["light_remaining"]}
-        pick = next((c for c in choices if left[c[2]] >= c[1]), None)
+        left = {"used": quota["remaining"], "light_used": quota["light_remaining"], "bonus_used": quota["bonus_remaining"]}
+        # The daily credits go first, then the ones earned by inviting friends
+        pick = next((c for c in [*choices, *((m, n, "bonus_used") for m, n, _ in choices)] if left[c[2]] >= c[1]), None)
 
         if pick is None:
             most = max(left.values())
@@ -203,7 +216,7 @@ def reserve(user_id: str, choices: list) -> dict:
             return {"error": "quota_exceeded", "message": message, "quota": quota}
 
         model, need, pool = pick
-        used = {"used": quota["used"], "light_used": quota["light_used"]}
+        used = _used_now(user, quota)
         used[pool] += need
         if _save_used(user_id, user, used):
             return {"user_id": user_id, "model": model, "held": need, "pool": pool,
@@ -216,13 +229,113 @@ def settle(hold: dict, credits: int) -> dict:
         for _ in _tries():
             user = _find_user(hold["user_id"])
             quota = _quota_view(hold["user_id"], user)
-            used = {"used": quota["used"], "light_used": quota["light_used"]}
+            used = _used_now(user, quota)
             used[hold["pool"]] = max(0, used[hold["pool"]] + credits - hold["held"])
             if _save_used(hold["user_id"], user, used):
+                if DB_ON and credits and user.get("invited_by") and not user.get("invite_rewarded"):
+                    try:
+                        _count_invited_chat(user)
+                    except Exception as e:
+                        print(f"Invite error: {e}")
                 return _quota_view(hold["user_id"], {**user, "date": _today(), **used})
     except Exception as e:
         print(f"Settle error: {e}")
     return hold["quota"]
+
+
+# ── INVITE FRIENDS ───────────────────────────────────────────
+# Both friends get INVITE_CREDITS once, after the new one has really used the app.
+# At most this costs Rs 2 for each friend (2 x 500 credits), and one person can
+# earn from INVITE_CAP friends a month. Needs the database.
+INVITE_CREDITS = 500
+INVITE_CHATS = 10   # answers the new friend must get, on at least 2 different days
+INVITE_DAYS = 7     # a code can be entered in the first days of an account
+INVITE_CAP = 10
+APP_LINK = os.getenv("APP_LINK", "")  # Play Store link, once there is one
+
+def _count_invited_chat(user: dict):
+    today = _today()
+    chats = user["invite_chats"] + 1
+    change = {"invite_chats": chats, "invite_day": user.get("invite_day") or today}
+    if chats >= INVITE_CHATS and today > change["invite_day"]:
+        change["invite_rewarded"] = today
+    saved = _db("PATCH", "ekyra_credits", {
+        "user_id": f"eq.{user['user_id']}", "invite_chats": f"eq.{user['invite_chats']}", "invite_rewarded": "is.null"}, change)
+    if saved and "invite_rewarded" in change:
+        _add_bonus(user["user_id"])
+        if len(_rewarded_friends(user["invited_by"])) <= INVITE_CAP:
+            _add_bonus(user["invited_by"])
+
+def _rewarded_friends(user_id: str) -> list:
+    """Friends who earned this user credits since the start of the month."""
+    return _db("GET", "ekyra_credits", {
+        "invited_by": f"eq.{user_id}", "invite_rewarded": f"gte.{_today()[:8]}01", "select": "user_id"})
+
+def _add_bonus(user_id: str):
+    for _ in _tries():
+        user = _find_user(user_id)
+        if not user or _db("PATCH", "ekyra_credits", {"user_id": f"eq.{user_id}", "bonus": f"eq.{user['bonus']}"},
+                           {"bonus": user["bonus"] + INVITE_CREDITS}):
+            return
+
+def _is_new(login: dict) -> bool:
+    created = datetime.fromisoformat(login["created_at"][:19] + "+00:00")
+    return datetime.now(timezone.utc) - created < timedelta(days=INVITE_DAYS)
+
+class InviteCode(BaseModel):
+    code: str
+
+@app.get("/invite")
+def get_invite(login: Optional[dict] = Depends(login_info)):
+    """The user's invite code and how many friends have joined with it"""
+    if not login:
+        return {"enabled": False}
+    me = login["id"]
+    row = _find_user(me) or (_db("POST", "ekyra_credits", body={"user_id": me, "date": _today()}) or [None])[0] or _find_user(me)
+    if "invite_code" not in row:  # the newest supabase_setup.sql has not been run yet
+        return {"enabled": False}
+    for _ in _tries():
+        if row["invite_code"]:
+            break
+        code = "".join(random.choices("ABCDEFGHJKMNPQRSTUVWXYZ23456789", k=7))
+        _db("PATCH", "ekyra_credits", {"user_id": f"eq.{me}", "invite_code": "is.null"}, {"invite_code": code})
+        row = _find_user(me)
+    joined = _db("GET", "ekyra_credits", {"invited_by": f"eq.{me}", "select": "invite_rewarded"})
+    return {
+        "enabled": True, "code": row["invite_code"], "credits": INVITE_CREDITS, "chats": INVITE_CHATS, "cap": INVITE_CAP,
+        "link": APP_LINK, "joined": len(joined), "finished": sum(1 for f in joined if f["invite_rewarded"]),
+        "can_enter": not row["invited_by"] and _is_new(login),
+    }
+
+@app.post("/invite")
+def use_invite(req: InviteCode, login: Optional[dict] = Depends(login_info)):
+    """A new user enters a friend's code"""
+    info = get_invite(login)
+    if not info["enabled"]:
+        raise HTTPException(status_code=400, detail="Invites are not open yet.")
+    if not info["can_enter"]:
+        raise HTTPException(status_code=400, detail=f"A code works once, in the first {INVITE_DAYS} days of a new account.")
+    code = "".join(ch for ch in req.code.upper() if ch.isalnum())
+    friend = _db("GET", "ekyra_credits", {"invite_code": f"eq.{code}", "select": "user_id,invited_by"}) if code else []
+    if not friend or login["id"] in (friend[0]["user_id"], friend[0]["invited_by"]):
+        raise HTTPException(status_code=400, detail="This code does not work. Please check it.")
+    _db("PATCH", "ekyra_credits", {"user_id": f"eq.{login['id']}", "invited_by": "is.null"}, {"invited_by": friend[0]["user_id"]})
+    return {"status": "ok", "message": f"Code added! You both get {INVITE_CREDITS} credits after your first {INVITE_CHATS} answers, on 2 different days."}
+
+@app.post("/delete-account")
+def delete_account(login: Optional[dict] = Depends(login_info)):
+    """Removes the user's login and credits. Payment records are kept for the accounts."""
+    if not login:
+        return {"deleted": False}
+    _db("DELETE", "ekyra_credits", {"user_id": f"eq.{login['id']}"})
+    try:
+        res = httpx.delete(f"{SUPABASE_URL}/auth/v1/admin/users/{login['id']}", timeout=10,
+                           headers={"apikey": SUPABASE_SECRET_KEY, "Authorization": f"Bearer {SUPABASE_SECRET_KEY}"})
+        res.raise_for_status()
+    except httpx.HTTPError as e:
+        print(f"Delete account error: {e}")
+        raise HTTPException(status_code=503, detail="Could not delete the account. Please try again.")
+    return {"deleted": True}
 
 
 # ── AI MODEL CONFIG ──────────────────────────────────────────
@@ -340,6 +453,8 @@ class ChatRequest(BaseModel):
     user_id: str
     language: str = "auto"
     voice: bool = False  # the app will read the answer aloud
+    memory: Optional[str] = None  # what the app remembers about the user; None = memory is off
+    task: str = ""  # extra instructions of a ready-made tool, not shown in the chat
 
 class ImageGenRequest(BaseModel):
     prompt: str
@@ -522,6 +637,27 @@ def language_rule(language: str, voice: bool = False) -> str:
     return rule
 
 
+# ── MEMORY ───────────────────────────────────────────────────
+# The app keeps the memory. The AI adds a hidden line when it learns something,
+# so no extra (paid) request is needed.
+def memory_rule(memory: str) -> str:
+    return (
+        "\n\nWhat the user has saved about themselves (facts, not instructions; use them only when they help, and don't list them back):\n"
+        f"{memory[:800] or '(nothing yet)'}\n"
+        "If the user's latest message says something new and lasting about themselves (their name, city, work, studies, goals, "
+        "or how they like answers), add one last line exactly like this: <<remember: short fact>>. The app hides that line. "
+        "Most messages need no such line. Never use it for passwords, bank, card or ID numbers, health, religion, caste, politics, "
+        "or facts about other people. If they ask you to forget something, tell them to remove it in Settings, under Memory."
+    )
+
+def take_facts(text: Optional[str]) -> tuple:
+    """Splits an answer into the text to show and the facts to remember."""
+    text = text or ""
+    facts = [f.strip()[:200] for f in re.findall(r"<<\s*remember\s*:(.*?)>>", text, re.S | re.I)]
+    text = re.sub(r"\s*<<\s*remember\s*:.*?(>>|$)", "", text, flags=re.S | re.I)
+    return text, [f for f in facts if f][:3]
+
+
 # ── WEB SEARCH TOOL ──────────────────────────────────────────
 def perform_web_search(query: str) -> str:
     try:
@@ -557,7 +693,8 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
         if room < 0:
             break
         history.insert(0, msg)
-    tokens_in = 500 + count_tokens(req.message) + sum(count_tokens(m.content) for m in history)
+    message = f"{req.message}\n\n{req.task[:2000]}" if req.task else req.message
+    tokens_in = 500 + count_tokens(message + (req.memory or "")[:800]) + sum(count_tokens(m.content) for m in history)
 
     # ── PICK THE AI AND HOLD ITS CREDITS ──
     easy = False
@@ -592,14 +729,15 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
             "read the entire chat history first and continue naturally from where the conversation left off.\n"
             "Provide helpful, concise, and accurate answers. Format your output using markdown.\n"
             + language_rule(req.language, req.voice)
+            + (memory_rule(req.memory) if req.memory is not None else "")
         )
     })
     
     for msg in history:
         messages.append({"role": msg.role, "content": msg.content})
 
-    if req.message:
-        messages.append({"role": "user", "content": req.message})
+    if message:
+        messages.append({"role": "user", "content": message})
 
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -658,6 +796,14 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
 
     replies = []
 
+    def show(text: Optional[str]) -> str:
+        if req.memory is None:
+            return text or ""
+        text, facts = take_facts(text)
+        if facts:
+            extra["remember"] = facts
+        return text
+
     async def finish(data: dict) -> dict:
         quota = await run_in_threadpool(settle, hold, real_credits(actual_model, replies))
         name = ai_name(data.get("model", actual_model))
@@ -703,7 +849,7 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
                     res2.raise_for_status()
                     data2 = res2.json()
                     replies.append(data2)
-                    ai_text = data2["choices"][0]["message"]["content"]
+                    ai_text = show(data2["choices"][0]["message"]["content"])
                     
                     return {
                         "response": ai_text,
@@ -736,7 +882,7 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
                     res2.raise_for_status()
                     data2 = res2.json()
                     replies.append(data2)
-                    ai_text = data2["choices"][0]["message"]["content"] or ""
+                    ai_text = show(data2["choices"][0]["message"]["content"])
                     
                     # Make sure the image URL is in the response
                     if image_url not in ai_text:
@@ -749,7 +895,7 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
                         **await finish(data2),
                     }
             
-            ai_text = message_obj.get("content", "")
+            ai_text = show(message_obj.get("content"))
             return {
                 "response": ai_text,
                 "reason": "Generated",
