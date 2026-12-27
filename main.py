@@ -3,6 +3,8 @@ import json
 import base64
 import io
 import math
+import random
+import time
 try:
     from pypdf import PdfReader
 except ImportError:
@@ -89,13 +91,14 @@ def login_user(request: Request) -> Optional[str]:
 # "limit" is the daily credits for the plan's AIs. "light" is a second daily
 # allowance: when the first one ends, chat carries on with the Light AIs.
 # 1 credit = Rs 0.002 of real AI cost, so a customer who uses everything every
-# day costs (limit + light) x 0.06 rupees a month: about two thirds of the price.
+# day costs (limit + light) x 0.06 rupees a month: at most about two thirds of the
+# price. Pro is the plan we recommend to most people.
 TIERS = {
     "free":     {"limit": 200,    "light": 0,    "label": "Free",     "price": 0},
-    "starter":  {"limit": 1200,   "light": 1000, "label": "Starter",  "price": 199},
+    "starter":  {"limit": 600,    "light": 500,  "label": "Starter",  "price": 199},
     "pro":      {"limit": 7500,   "light": 1500, "label": "Pro",      "price": 799},
     "ultra":    {"limit": 13000,  "light": 1500, "label": "Ultra",    "price": 1299},
-    "ultimate": {"limit": 15000,  "light": 2000, "label": "Ultimate", "price": 1499},
+    "ultimate": {"limit": 20000,  "light": 2000, "label": "Ultimate", "price": 1999},
 }
 PLAN_DAYS = 30
 RUPEES_PER_DOLLAR = 110  # above the real rate, to cover OpenRouter's fee and card charges
@@ -173,10 +176,17 @@ def _quota_view(user_id: str, user: Optional[dict]) -> dict:
 def get_user_quota(user_id: str) -> dict:
     return _quota_view(user_id, _find_user(user_id))
 
+def _tries():
+    """Up to 10 tries, with a short random wait so requests of one user don't keep colliding."""
+    for n in range(10):
+        if n:
+            time.sleep(random.uniform(0.01, 0.05) * n)
+        yield n
+
 def reserve(user_id: str, choices: list) -> dict:
     """Holds credits for the first choice the user can afford.
     Each choice is (AI id or "image", credits needed, "used" or "light_used")."""
-    for _ in range(5):
+    for _ in _tries():
         user = _find_user(user_id)
         quota = _quota_view(user_id, user)
         left = {"used": quota["remaining"], "light_used": quota["light_remaining"]}
@@ -203,7 +213,7 @@ def reserve(user_id: str, choices: list) -> dict:
 def settle(hold: dict, credits: int) -> dict:
     """Swaps the held credits for what the reply really cost (0 = give them back)."""
     try:
-        for _ in range(5):
+        for _ in _tries():
             user = _find_user(hold["user_id"])
             quota = _quota_view(hold["user_id"], user)
             used = {"used": quota["used"], "light_used": quota["light_used"]}
@@ -245,8 +255,8 @@ LEVEL_MODELS = {
         "Grok":    "x-ai/grok-4.3",
     },
     "medium": {
-        "ChatGPT": "openai/gpt-6.2-sol",
-        "Claude":  "anthropic/claude-sonnet-5.6",
+        "ChatGPT": "openai/gpt-6-luna",
+        "Claude":  "anthropic/claude-haiku-5.5",
         "Gemini":  "google/gemini-3.7-flash",
         "Grok":    "x-ai/grok-4.3",
     },
@@ -259,6 +269,7 @@ LEVEL_MODELS = {
 }
 PLAN_LEVEL = {"free": "light", "starter": "medium", "pro": "premium", "ultra": "premium", "ultimate": "premium"}
 TOP_MODELS = {"Claude Opus 5.6": "anthropic/claude-opus-5.6"}  # extra AI for Pro and above
+PRO_AIS = {**TOP_MODELS, "Claude Sonnet 5.6": "anthropic/claude-sonnet-5.6", "GPT 6.2 Sol": "openai/gpt-6.2-sol"}  # shown locked below Pro
 FILE_MODELS = {"light": "google/gemini-2.5-flash-lite", "medium": "google/gemini-3.7-flash", "premium": "google/gemini-3.7-flash"}
 
 def credits_for(model: str, tokens_in: int, tokens_out: int = 500) -> int:
@@ -273,7 +284,7 @@ def count_tokens(text: str) -> int:
 def max_reply(model: str, budget: int, tokens_in: int, level: str) -> int:
     """Longest reply, in tokens, that still fits in the user's credits."""
     fits = (budget - credits_for(model, tokens_in, 0)) / CREDITS_PER_DOLLAR * 1_000_000 / AI[model][2]
-    return max(300, min(1500 if level == "light" else 4000, int(fits)))
+    return max(300, min(4000 if level == "premium" else 1500, int(fits)))
 
 def real_credits(model: str, replies: list) -> int:
     """What the replies really cost, from OpenRouter's own numbers."""
@@ -298,9 +309,10 @@ def models_for(plan: str) -> list:
         model = LEVEL_MODELS[level][brand]
         name = f"{brand} (Light)" if level == "light" else AI[model][0]
         models.append({"id": brand, "name": name, "theme": theme, "desc": f"{desc} · ~{credits_for(model, 1200)} credits"})
-    for name, model in TOP_MODELS.items():
-        models.append({"id": name, "name": name, "theme": "claude", "locked": level != "premium",
-                       "desc": f"Deep thinking AI · ~{credits_for(model, 1200)} credits"})
+    locked = level != "premium"
+    for name, model in (PRO_AIS if locked else TOP_MODELS).items():
+        about = "In Pro and above" if locked else f"Deep thinking AI · ~{credits_for(model, 1200)} credits"
+        models.append({"id": name, "name": name, "theme": "gpt" if "GPT" in name else "claude", "locked": locked, "desc": about})
     return models
 
 def pick_choices(level: str, brand: str, tokens_in: int, top: str = "", easy: bool = False) -> list:
@@ -309,9 +321,9 @@ def pick_choices(level: str, brand: str, tokens_in: int, top: str = "", easy: bo
     light_need = credits_for(light, tokens_in)
     if level == "light":
         return [(light, light_need, "used")]
-    if easy:
-        return [(light, light_need, "light_used"), (light, light_need, "used")]
     model = TOP_MODELS[top] if level == "premium" and top in TOP_MODELS else LEVEL_MODELS[level][brand]
+    if easy or model == light:
+        return [(light, light_need, "light_used"), (light, light_need, "used")]
     return [(model, credits_for(model, tokens_in), "used"), (light, light_need, "light_used")]
 
 
@@ -326,6 +338,8 @@ class ChatRequest(BaseModel):
     history: List[ChatMessage]
     model: str
     user_id: str
+    language: str = "auto"
+    voice: bool = False  # the app will read the answer aloud
 
 class ImageGenRequest(BaseModel):
     prompt: str
@@ -488,6 +502,26 @@ async def route_prompt(prompt: str, api_key: str) -> tuple:
         return "ChatGPT", True
 
 
+# ── LANGUAGE ─────────────────────────────────────────────────
+LANGUAGE_RULES = {
+    "english":  "Reply in English.",
+    "hinglish": "Reply in Hinglish: everyday Hindi mixed with common English words, written only in English letters (for example: 'Haan, yeh kaam aaj ho jayega').",
+    "hindi":    "Reply in simple, everyday Hindi in Devanagari script. Keep common English words such as mobile or computer.",
+    "marathi":  "Reply in simple, everyday Marathi in Devanagari script. Use Marathi, not Hindi. Keep common English words such as mobile or computer.",
+}
+
+def language_rule(language: str, voice: bool = False) -> str:
+    rule = LANGUAGE_RULES.get(language)
+    if rule:
+        rule += " Do this even if the user writes in another language, unless they ask for a different language or a translation."
+    else:
+        rule = ("Reply in the language and script of the user's latest message. "
+                "If they write Hindi or Marathi in English letters, reply the same way, in English letters.")
+    if voice:
+        rule += " The user asked by voice and will hear your answer: keep it short and natural to say, with no tables, lists or code unless they ask for them."
+    return rule
+
+
 # ── WEB SEARCH TOOL ──────────────────────────────────────────
 def perform_web_search(query: str) -> str:
     try:
@@ -517,7 +551,7 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
     level = PLAN_LEVEL[(await run_in_threadpool(get_user_quota, user_id))["tier"]]
 
     # Older messages are left out once a chat gets long, to keep each reply cheap
-    history, room = [], 8000 if level == "light" else 16000
+    history, room = [], 16000 if level == "premium" else 8000
     for msg in reversed(req.history):
         room -= len(msg.content)
         if room < 0:
@@ -556,7 +590,8 @@ async def chat(req: ChatRequest, login: Optional[str] = Depends(login_user)):
             "Extract the best possible image prompt from their request and call the tool.\n\n"
             "IMPORTANT: Always remember the full conversation context. If you are switched to a different AI model mid-conversation, "
             "read the entire chat history first and continue naturally from where the conversation left off.\n"
-            "Provide helpful, concise, and accurate answers. Format your output using markdown."
+            "Provide helpful, concise, and accurate answers. Format your output using markdown.\n"
+            + language_rule(req.language, req.voice)
         )
     })
     
@@ -732,6 +767,7 @@ async def analyze_file(
     prompt: str = Form(...),
     model: str = Form(...),
     user_id: str = Form(...),
+    language: str = Form("auto"),
     file: UploadFile = File(...),
     login: Optional[str] = Depends(login_user)
 ):
@@ -740,6 +776,8 @@ async def analyze_file(
 
     user_id = login or user_id
     level = PLAN_LEVEL[(await run_in_threadpool(get_user_quota, user_id))["tier"]]
+    if language in LANGUAGE_RULES:
+        prompt += "\n\n" + language_rule(language)
     content = await file.read()
     mime_type = file.content_type or ""
     filename_lower = file.filename.lower() if file.filename else ""
