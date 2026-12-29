@@ -9,3 +9,7 @@ lxml==6.2.1
 cssselect==1.6.0
 pypdf==7.4.2
 python-docx==1.2.0
+fpdf2==2.9.0
+uharfbuzz==0.57.0
+markdown-it-py==4.4.0
+openpyxl==3.1.5

@@ -18,9 +18,9 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, File, UploadFile, Form, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+from typing import List, Literal, Optional, Dict, Any
 import httpx
 import urllib.request
 import urllib.parse
@@ -1696,6 +1696,38 @@ async def read_document(kind: str, content: bytes) -> str:
     if reader.returncode != 0:
         raise HTTPException(status_code=400, detail="Could not read this file. Please check that it is a normal text, PDF or Word (.docx) file, or try a smaller one.")
     return text.decode("utf-8")
+
+# ── DOWNLOADS ────────────────────────────────────────────────
+FILE_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+class FileRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=60000)
+    kind: Literal["pdf", "docx", "xlsx"]
+
+@app.post("/file")
+async def make_file(req: FileRequest, login: Optional[str] = Depends(ai_user)):
+    """An answer as a PDF, Word or Excel file. Uses no AI and no credits, and keeps nothing."""
+    async with _readers:
+        maker = await asyncio.create_subprocess_exec(
+            sys.executable, str(Path(__file__).with_name("make_file.py")), req.kind,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            content, _ = await asyncio.wait_for(maker.communicate(req.text.encode("utf-8", "ignore")), timeout=50)
+        except asyncio.TimeoutError:
+            content = b""
+        finally:
+            if maker.returncode is None:
+                maker.kill()
+                await maker.wait()
+    if maker.returncode == 3:
+        return JSONResponse({"error": "letters"})  # the app then suggests Word
+    if maker.returncode != 0 or not content:
+        raise HTTPException(status_code=400, detail="Could not make this file.")
+    return Response(content, media_type=FILE_TYPES[req.kind])
 
 @app.post("/analyze")
 async def analyze_file(
