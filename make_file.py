@@ -1,6 +1,7 @@
 """Turns an answer (Markdown) into a PDF, Word or Excel file. main.py runs this as a
 separate program with a time and memory limit, so a strange text can only stop itself."""
 import io
+import os
 import re
 import sys
 from pathlib import Path
@@ -255,7 +256,7 @@ NUMBER = re.compile(r"(-?)\s*(₹|Rs\.?|INR)?\s*(-?)(\d[\d,]*(?:\.\d+)?)\s*(%|/-
 
 def value_of(s: str):
     """(value, format): real numbers can be added up in Excel; the rest stays text."""
-    m = NUMBER.fullmatch(s)
+    m = NUMBER.fullmatch(s) if len(s) <= 40 else None  # a very long cell would take minutes to check
     if not m:
         return s, None
     digits = m[4].replace(",", "")
@@ -340,7 +341,8 @@ if __name__ == "__main__":
     try:
         import resource  # Linux only, so local tests on Windows run without these limits
         resource.setrlimit(resource.RLIMIT_AS, (400 << 20, 400 << 20))
-        resource.setrlimit(resource.RLIMIT_CPU, (25, 25))
+        resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+        os.nice(10)  # chats go first when the processor is busy
     except ImportError:
         pass
     try:

@@ -1704,6 +1704,9 @@ FILE_TYPES = {
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 
+_maker = asyncio.Semaphore(1)  # so one of the two places above always stays free for reading files
+_making = set()  # users whose file is being made
+
 class FileRequest(BaseModel):
     text: str = Field(min_length=1, max_length=60000)
     kind: Literal["pdf", "docx", "xlsx"]
@@ -1711,7 +1714,17 @@ class FileRequest(BaseModel):
 @app.post("/file")
 async def make_file(req: FileRequest, login: Optional[str] = Depends(ai_user)):
     """An answer as a PDF, Word or Excel file. Uses no AI and no credits, and keeps nothing."""
-    async with _readers:
+    if login in _making:
+        raise TooFast()  # one at a time, so nobody can fill the queue for everyone else
+    if login:
+        _making.add(login)
+    try:
+        return await _make_file(req)
+    finally:
+        _making.discard(login)
+
+async def _make_file(req: FileRequest):
+    async with _maker, _readers:
         maker = await asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).with_name("make_file.py")), req.kind,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
